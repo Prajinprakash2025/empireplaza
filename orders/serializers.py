@@ -243,6 +243,16 @@ class OrderReadSerializer(serializers.ModelSerializer):
     delivery_boy = serializers.SerializerMethodField()
     packing_duration_mins = serializers.SerializerMethodField()
     address_change_count = serializers.SerializerMethodField()
+    review = serializers.SerializerMethodField()
+
+    def get_review(self, obj):
+        # Only a delivered order can have been reviewed
+        if obj.status != 'delivered':
+            return None
+        review = getattr(obj, 'review', None)
+        if review is None:
+            return None
+        return {'rating': review.rating, 'comment': review.comment}
 
     def get_address_change_count(self, obj):
         return len(obj.address_history or [])
@@ -315,6 +325,7 @@ class OrderReadSerializer(serializers.ModelSerializer):
             'packed_at',
             'packing_duration_mins',
             'address_change_count',
+            'review',
         ]
 
 

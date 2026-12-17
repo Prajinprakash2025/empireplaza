@@ -1,3 +1,4 @@
+from django.core.validators import MaxValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -38,6 +39,20 @@ class SiteSetting(models.Model):
     free_delivery_threshold = models.DecimalField(
         max_digits=8, decimal_places=2, null=True, blank=True, default=None,
         help_text="Order subtotal for free delivery (null = no free delivery)"
+    )
+
+    # Delivery time shown to customers
+    prep_time_minutes = models.PositiveSmallIntegerField(
+        default=20, validators=[MaxValueValidator(240)],
+        help_text="Minutes the kitchen needs to get an order ready"
+    )
+    minutes_per_km = models.PositiveSmallIntegerField(
+        default=4, validators=[MaxValueValidator(60)],
+        help_text="Minutes the delivery partner needs per KM"
+    )
+    extra_delivery_minutes = models.PositiveSmallIntegerField(
+        default=5, validators=[MaxValueValidator(120)],
+        help_text="Extra minutes for pickup, parking and handover"
     )
 
     # Footer & Working Hours
