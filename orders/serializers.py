@@ -242,6 +242,10 @@ class OrderReadSerializer(serializers.ModelSerializer):
     items = OrderItemReadSerializer(many=True, read_only=True)
     delivery_boy = serializers.SerializerMethodField()
     packing_duration_mins = serializers.SerializerMethodField()
+    address_change_count = serializers.SerializerMethodField()
+
+    def get_address_change_count(self, obj):
+        return len(obj.address_history or [])
 
     def get_delivery_boy(self, obj):
         try:
@@ -253,8 +257,12 @@ class OrderReadSerializer(serializers.ModelSerializer):
                 req = self.context.get('request')
                 raw_phone = boy.phone_number or ''
                 is_privileged = req and req.user and (req.user.is_staff or getattr(req.user, 'role', '') in ['admin', 'employee'] or req.user.id == obj.user_id or req.user.id == boy.id)
-                display_phone = raw_phone if is_privileged else (f"******{raw_phone[-4:]}" if len(raw_phone) >= 4 else "******")
+                # The customer reaches the rider through a masked call, so only staff
+                # and the rider themselves ever receive the real number.
+                can_see_phone = req and req.user and (req.user.is_staff or getattr(req.user, 'role', '') in ['admin', 'employee'] or req.user.id == boy.id)
+                display_phone = raw_phone if can_see_phone else (f"******{raw_phone[-4:]}" if len(raw_phone) >= 4 else "******")
 
+                from django.conf import settings as django_settings
                 from django.utils import timezone
                 is_fresh = False
                 if profile and profile.is_on_duty and profile.current_latitude is not None and profile.current_longitude is not None:
@@ -265,6 +273,10 @@ class OrderReadSerializer(serializers.ModelSerializer):
                     'id': boy.id,
                     'name': name,
                     'phone': display_phone,
+                    'call_available': all(
+                        getattr(django_settings, key, '')
+                        for key in ('EXOTEL_ACCOUNT_SID', 'EXOTEL_API_KEY', 'EXOTEL_API_TOKEN', 'EXOTEL_CALLER_ID')
+                    ),
                     'employee_id': getattr(boy, 'employee_id', None),
                     'status': obj.delivery_details.status,
                     'latitude': profile.current_latitude if (profile and is_privileged and is_fresh) else None,
@@ -302,6 +314,7 @@ class OrderReadSerializer(serializers.ModelSerializer):
             'updated_at',
             'packed_at',
             'packing_duration_mins',
+            'address_change_count',
         ]
 
 

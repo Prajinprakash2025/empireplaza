@@ -110,6 +110,12 @@ class Order(models.Model):
         help_text="Exact GPS longitude of delivery address",
     )
 
+    address_history = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Previous delivery addresses, oldest first (customer address changes)",
+    )
+
     status = models.CharField(
         max_length=30,
         choices=STATUS_CHOICES,

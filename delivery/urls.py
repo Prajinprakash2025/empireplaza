@@ -9,6 +9,7 @@ from .views import (
     DeliveryProfileView,
     UpdateLocationView,
     CallCustomerView,
+    CallRiderView,
 )
 
 urlpatterns = [
@@ -51,6 +52,11 @@ urlpatterns = [
         'orders/<int:order_id>/call-customer',
         CallCustomerView.as_view(),
         name='call_customer'
+    ),
+    path(
+        'orders/<int:order_id>/call-rider',
+        CallRiderView.as_view(),
+        name='call_rider'
     ),
     path(
         'update-location',

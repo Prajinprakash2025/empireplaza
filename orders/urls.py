@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from .address_change import OrderAddressChangeView
 
 urlpatterns = [
     # --- 🛒 CART URLS ---
@@ -13,6 +14,7 @@ urlpatterns = [
     path('checkout', views.CheckoutView.as_view(), name='order-checkout'),
     path('my-orders', views.CustomerOrderListView.as_view(), name='customer-order-list'),
     path('my-orders/<int:pk>', views.CustomerOrderDetailView.as_view(), name='customer-order-detail'),
+    path('my-orders/<int:pk>/address', OrderAddressChangeView.as_view(), name='customer-order-address'),
     path('my-orders/<int:pk>/cancel', views.CustomerOrderCancelView.as_view(), name='customer-order-cancel'),
 
     # --- 👨‍💼 STAFF / ADMIN ORDER MANAGEMENT & ANALYTICS ---

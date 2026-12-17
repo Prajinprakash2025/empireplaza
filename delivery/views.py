@@ -1,5 +1,5 @@
 from django.utils import timezone
-from rest_framework import status
+from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -463,59 +463,118 @@ class CallCustomerView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        sid = getattr(settings, 'EXOTEL_ACCOUNT_SID', '')
-        api_key = getattr(settings, 'EXOTEL_API_KEY', '')
-        api_token = getattr(settings, 'EXOTEL_API_TOKEN', '')
-        subdomain = getattr(settings, 'EXOTEL_SUBDOMAIN', 'api.exotel.com')
-        caller_id = getattr(settings, 'EXOTEL_CALLER_ID', '')
+        return _connect_masked_call(
+            request.user.phone_number, delivery.order.customer_phone
+        )
 
-        if not (sid and api_key and api_token and caller_id):
-            return Response(
-                {"error": "Call masking is not configured on the server."},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
 
-        rider_phone = _normalize_indian_phone(getattr(request.user, 'phone_number', ''))
-        customer_phone = _normalize_indian_phone(delivery.order.customer_phone)
+def _connect_masked_call(from_number, to_number):
+    """
+    Rings from_number first, then bridges it to to_number through Exotel.
+    Both sides only see the Exotel caller ID.
+    """
+    import base64
+    import json
+    import urllib.parse
+    import urllib.request
+    import urllib.error
+    from django.conf import settings
 
-        if not rider_phone or not customer_phone:
-            return Response(
-                {"error": "Rider or customer phone number is missing."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+    sid = getattr(settings, 'EXOTEL_ACCOUNT_SID', '')
+    api_key = getattr(settings, 'EXOTEL_API_KEY', '')
+    api_token = getattr(settings, 'EXOTEL_API_TOKEN', '')
+    subdomain = getattr(settings, 'EXOTEL_SUBDOMAIN', 'api.exotel.com')
+    caller_id = getattr(settings, 'EXOTEL_CALLER_ID', '')
 
-        url = f"https://{subdomain}/v1/Accounts/{sid}/Calls/connect.json"
-        payload = urllib.parse.urlencode({
-            'From': rider_phone,
-            'To': customer_phone,
-            'CallerId': caller_id,
-            'CallType': 'trans',
-        }).encode('utf-8')
+    if not (sid and api_key and api_token and caller_id):
+        return Response(
+            {"error": "Call masking is not configured on the server."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
 
-        auth = base64.b64encode(f"{api_key}:{api_token}".encode('utf-8')).decode('utf-8')
-        req = urllib.request.Request(url, data=payload, method='POST')
-        req.add_header('Authorization', f'Basic {auth}')
-        req.add_header('Content-Type', 'application/x-www-form-urlencoded')
+    from_phone = _normalize_indian_phone(from_number or '')
+    to_phone = _normalize_indian_phone(to_number or '')
+    if not from_phone or not to_phone:
+        return Response(
+            {"error": "A phone number needed for this call is missing."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
+    url = f"https://{subdomain}/v1/Accounts/{sid}/Calls/connect.json"
+    payload = urllib.parse.urlencode({
+        'From': from_phone,
+        'To': to_phone,
+        'CallerId': caller_id,
+        'CallType': 'trans',
+    }).encode('utf-8')
+
+    auth = base64.b64encode(f"{api_key}:{api_token}".encode('utf-8')).decode('utf-8')
+    req = urllib.request.Request(url, data=payload, method='POST')
+    req.add_header('Authorization', f'Basic {auth}')
+    req.add_header('Content-Type', 'application/x-www-form-urlencoded')
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_data = json.loads(resp.read().decode('utf-8'))
+            call_sid = resp_data.get('Call', {}).get('Sid')
+            return Response({
+                "message": "Connecting masked call to your phone. Please pick up!",
+                "call_sid": call_sid,
+            })
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='replace')
+        msg = "Failed to initiate masked call."
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                resp_data = json.loads(resp.read().decode('utf-8'))
-                call_sid = resp_data.get('Call', {}).get('Sid')
-                return Response({
-                    "message": "Connecting masked call to your phone. Please pick up!",
-                    "call_sid": call_sid,
-                })
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='replace')
-            msg = "Failed to initiate masked call."
-            try:
-                err_json = json.loads(err_body)
-                msg = err_json.get('RestException', {}).get('Message') or msg
-            except Exception:
-                pass
-            return Response({"error": msg}, status=status.HTTP_502_BAD_GATEWAY)
+            err_json = json.loads(err_body)
+            msg = err_json.get('RestException', {}).get('Message') or msg
         except Exception:
-            return Response(
-                {"error": "Could not reach call service. Please try again."},
-                status=status.HTTP_502_BAD_GATEWAY,
+            pass
+        return Response({"error": msg}, status=status.HTTP_502_BAD_GATEWAY)
+    except Exception:
+        return Response(
+            {"error": "Could not reach call service. Please try again."},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+
+
+class CallRiderView(APIView):
+    """
+    Lets a customer call the rider carrying their order, masked through Exotel.
+    The first leg always rings the logged-in account's own number, never a number
+    taken from the order, so this can't be used to make Exotel ring someone else.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    COOLDOWN_SECONDS = 30
+
+    def post(self, request, order_id):
+        from django.core.cache import cache
+
+        delivery = (
+            Delivery.objects.select_related('delivery_boy')
+            .filter(
+                order_id=order_id,
+                order__user=request.user,
+                order__status='out_for_delivery',
+                status='assigned',
             )
+            .first()
+        )
+        if not delivery:
+            return Response(
+                {"error": "You can call the delivery partner once your order is on the way."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        cooldown_key = f"call-rider:{request.user.id}"
+        if not cache.add(cooldown_key, 1, timeout=self.COOLDOWN_SECONDS):
+            return Response(
+                {"error": "A call was just started. Please wait a few seconds and try again."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        response = _connect_masked_call(
+            request.user.phone_number, delivery.delivery_boy.phone_number
+        )
+        if response.status_code != 200:
+            cache.delete(cooldown_key)
+        return response
