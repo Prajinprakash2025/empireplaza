@@ -67,13 +67,14 @@ class AdminUserSerializer(serializers.ModelSerializer):
 class StaffLoginSerializer(serializers.Serializer):
     identifier = serializers.CharField(required=False, allow_blank=True)
     username = serializers.CharField(required=False, allow_blank=True)
+    phone_number = serializers.CharField(required=False, allow_blank=True)
     email = serializers.CharField(required=False, allow_blank=True)
     password = serializers.CharField(write_only=True, required=True)
 
     def validate(self, attrs):
-        identifier = attrs.get('identifier') or attrs.get('username') or attrs.get('email')
+        identifier = attrs.get('identifier') or attrs.get('phone_number') or attrs.get('username') or attrs.get('email')
         if not identifier:
-            raise serializers.ValidationError({"identifier": "Please provide username, email, or identifier."})
+            raise serializers.ValidationError({"identifier": "Please provide mobile number, username, or email."})
         attrs['identifier'] = identifier
         return attrs
 

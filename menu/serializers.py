@@ -67,6 +67,11 @@ class MenuItemSerializer(serializers.ModelSerializer):
             'name',
             'description',
             'image',
+            'image_position',
+            'image_zoom',
+            'banner_image',
+            'banner_image_position',
+            'banner_image_zoom',
             'dietary_preference',
             'has_variants',
             'actual_price',
@@ -90,6 +95,18 @@ class MenuItemSerializer(serializers.ModelSerializer):
         if packing_charge in ('', None):
             clean_data['packing_charge'] = 0.00
 
+        if 'image_position' in clean_data and not clean_data.get('image_position'):
+            clean_data['image_position'] = '50% 50%'
+
+        if 'image_zoom' in clean_data and clean_data.get('image_zoom') in ('', None):
+            clean_data['image_zoom'] = 1.0
+
+        if 'banner_image_position' in clean_data and not clean_data.get('banner_image_position'):
+            clean_data['banner_image_position'] = '50% 50%'
+
+        if 'banner_image_zoom' in clean_data and clean_data.get('banner_image_zoom') in ('', None):
+            clean_data['banner_image_zoom'] = 1.0
+
         # 🌟 Item-ന് variants ഇല്ലെങ്കിൽ വെറുതെ വരുന്ന dummy variants ലിസ്റ്റ് ക്ലിയർ ചെയ്യുക
         has_variants = clean_data.get('has_variants', getattr(self.instance, 'has_variants', False) if self.instance else False)
         if has_variants in (False, 'false', 'False', 0, '0'):
@@ -110,6 +127,8 @@ class MenuItemSerializer(serializers.ModelSerializer):
         ret = super().to_representation(instance)
         if instance.image:
             ret['image'] = resolve_media_url(self.context.get('request'), instance.image)
+        if instance.banner_image:
+            ret['banner_image'] = resolve_media_url(self.context.get('request'), instance.banner_image)
         return ret
 
     # ============================================================

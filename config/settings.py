@@ -198,6 +198,7 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.AnonRateThrottle',
         'rest_framework.throttling.UserRateThrottle',
     ],
+    'NUM_PROXIES': 1,
     'DEFAULT_THROTTLE_RATES': {
         'anon': '1000/minute',
         'user': '1200/minute',
@@ -287,4 +288,12 @@ FIREBASE_API_KEY = os.getenv('FIREBASE_API_KEY', '')
 # Razorpay Payment Gateway Configuration
 RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '')
 RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '')
+RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '')
 
+
+# Exotel Call Masking Configuration
+EXOTEL_ACCOUNT_SID = os.getenv('EXOTEL_ACCOUNT_SID', '')
+EXOTEL_API_KEY = os.getenv('EXOTEL_API_KEY', '')
+EXOTEL_API_TOKEN = os.getenv('EXOTEL_API_TOKEN', '')
+EXOTEL_SUBDOMAIN = os.getenv('EXOTEL_SUBDOMAIN', 'api.exotel.com')
+EXOTEL_CALLER_ID = os.getenv('EXOTEL_CALLER_ID', '')

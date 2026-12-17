@@ -67,9 +67,12 @@ def calculate_delivery_fee(distance_km, items_subtotal=Decimal('0.00'), site_set
     if free_threshold is not None and items_subtotal >= free_threshold:
         return Decimal('0.00')
 
-    base_charge = Decimal(str(getattr(site_settings, 'base_delivery_charge', 20.00) or 20.00))
-    base_dist = float(getattr(site_settings, 'base_delivery_distance', 1.0) or 1.0)
-    per_km = Decimal(str(getattr(site_settings, 'per_km_charge', 10.00) or 10.00))
+    raw_base_charge = getattr(site_settings, 'base_delivery_charge', None)
+    base_charge = Decimal(str(raw_base_charge if raw_base_charge is not None else 20.00))
+    raw_base_dist = getattr(site_settings, 'base_delivery_distance', None)
+    base_dist = float(raw_base_dist if raw_base_dist is not None else 1.0)
+    raw_per_km = getattr(site_settings, 'per_km_charge', None)
+    per_km = Decimal(str(raw_per_km if raw_per_km is not None else 10.00))
 
     if distance_km <= 0.0:
         # Fallback to base charge if location was not provided

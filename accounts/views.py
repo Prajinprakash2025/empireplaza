@@ -54,7 +54,7 @@ class SignUpView(APIView):
         email = serializer.validated_data.get('email') or ''
         # Generate 6-digit OTP
         otp_code = str(random.randint(100000, 999999))
-        # Create or update user details (username crash aavathirikkan phone_number vechu unique aakkunnu)
+        # Create or fetch customer record without overwriting existing customer profile or verification state
         user, created = User.objects.get_or_create(
             phone_number=phone_number,
             defaults={
@@ -64,12 +64,18 @@ class SignUpView(APIView):
                 'role': 'user',
             }
         )
-        # If user existed as unverified, update their latest name and email
         if not created:
-            user.first_name = full_name
-            user.email = email
-            if not user.username:
-                user.username = f"user_{phone_number}"
+            if user.is_staff or user.is_superuser or user.role in ['admin', 'employee', 'delivery_boy']:
+                return Response(
+                    {"error": "Staff, administration, and delivery accounts must use their dedicated portals."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+            # Existing customer: return 200 so Firebase OTP can proceed, without modifying name, email, or is_verified
+            return Response({
+                "status": True,
+                "message": "Account details saved. OTP sent successfully for verification."
+            }, status=status.HTTP_200_OK)
+
         user.otp = otp_code
         user.otp_created_at = timezone.now()
         user.is_verified = False
@@ -165,6 +171,13 @@ class SendOTPView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+        # 🛡️ 1b. Security Check: Role Isolation (Admin/Staff/Delivery cannot use Customer OTP Login)
+        if user.is_staff or user.is_superuser or user.role in ['admin', 'employee', 'delivery_boy']:
+            return Response(
+                {"error": "Staff, administration, and delivery accounts must use their dedicated portals."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         # 🛡️ 2. Security Check: Deactivated / Blocked accounts
         if not user.is_active:
             return Response(
@@ -175,11 +188,10 @@ class SendOTPView(APIView):
         # Generate a random 6-digit OTP
         otp_code = str(random.randint(100000, 999999))
 
-        # Save OTP details to database
+        # Save OTP details to database (keep is_verified intact so login OTP never un-verifies an account)
         user.otp = otp_code
         user.otp_created_at = timezone.now()
-        user.is_verified = False
-        user.save()
+        user.save(update_fields=['otp', 'otp_created_at'])
 
         # Set 45-second cooldown and reset failed attempts counter for new OTP
         cache.set(cooldown_key, True, timeout=45)
@@ -215,6 +227,13 @@ class VerifyOTPView(APIView):
             user = User.objects.get(phone_number=phone_number)
         except User.DoesNotExist:
             return Response({"error": "User with this phone number not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        # 🛡️ 0. Security Check: Role Isolation (Admin/Staff/Delivery cannot use Customer OTP Verify)
+        if user.is_staff or user.is_superuser or user.role in ['admin', 'employee', 'delivery_boy']:
+            return Response(
+                {"error": "Staff, administration, and delivery accounts must use their dedicated portals."},
+                status=status.HTTP_403_FORBIDDEN
+            )
 
         # 🛡️ 1. Security Check: Deactivated / Blocked accounts
         if not user.is_active:
@@ -332,9 +351,14 @@ class FirebaseVerifyView(APIView):
         if not verified_phone:
             return Response({"error": "Invalid or expired Firebase ID token"}, status=status.HTTP_401_UNAUTHORIZED)
 
-        # Strip country code to get clean 10-digit phone number
-        digits_only = re.sub(r'\D', '', str(verified_phone))
-        clean_phone = digits_only[-10:] if len(digits_only) >= 10 else digits_only
+        # Strictly validate raw E.164 format for Indian (+91) numbers before stripping prefix
+        raw_e164 = str(verified_phone).strip()
+        if not re.fullmatch(r'\+91[6-9]\d{9}', raw_e164):
+            return Response(
+                {"error": "Only Indian (+91) mobile numbers are supported."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        clean_phone = raw_e164[3:]
 
         # Check existing user
         existing_user = User.objects.filter(phone_number=clean_phone).first()

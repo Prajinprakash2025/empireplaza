@@ -62,6 +62,10 @@ class SiteSetting(models.Model):
         default=True,
         help_text="Turn OFF to manually close the restaurant immediately."
     )
+    is_temporarily_paused = models.BooleanField(
+        default=False,
+        help_text="Turn ON to temporarily pause new online orders during heavy rush."
+    )
 
     # Cash on Delivery Control (Default: False / Disabled)
     is_cod_enabled = models.BooleanField(
@@ -125,7 +129,7 @@ class SiteSetting(models.Model):
 
     @property
     def is_open(self):
-        if not self.is_manually_open:
+        if not self.is_manually_open or self.is_temporarily_paused:
             return False
 
         if self.opening_time is None or self.closing_time is None:

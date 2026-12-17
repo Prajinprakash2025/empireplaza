@@ -34,6 +34,11 @@ class MenuItem(models.Model):
     name = models.CharField(max_length=255, verbose_name="Product Name")
     description = models.TextField(blank=True, null=True)
     image = models.ImageField(upload_to='menu_images/', blank=True, null=True, verbose_name="Product Image")
+    image_position = models.CharField(max_length=20, default='50% 50%', blank=True, verbose_name="Image Focal Point")
+    image_zoom = models.FloatField(default=1.0, verbose_name="Image Zoom")
+    banner_image = models.ImageField(upload_to='banner_images/', blank=True, null=True, verbose_name="Banner Image")
+    banner_image_position = models.CharField(max_length=20, default='50% 50%', blank=True, verbose_name="Banner Focal Point")
+    banner_image_zoom = models.FloatField(default=1.0, verbose_name="Banner Image Zoom")
     dietary_preference = models.CharField(max_length=10, choices=DIETARY_CHOICES, default='VEG')
     
     # 🌟 NEW FIELD: Sizes undo illayo ennu ariyikkan

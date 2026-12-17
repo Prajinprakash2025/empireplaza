@@ -8,7 +8,7 @@ from orders.models import Order
 from orders.serializers import OrderReadSerializer
 from orders.pusher_utils import trigger_order_event
 from .models import Delivery
-from .serializers import DeliverySerializer
+from .serializers import DeliverySerializer, RiderOrderReadSerializer
 
 def verify_rider_device_session(request, profile):
     """
@@ -47,7 +47,7 @@ class AvailableDeliveriesView(APIView):
             status='ready_for_pickup'
         ).order_by('created_at')
 
-        serializer = OrderReadSerializer(orders, many=True)
+        serializer = RiderOrderReadSerializer(orders, many=True)
         return Response(serializer.data)
 
 
@@ -416,3 +416,106 @@ class UpdateLocationView(APIView):
             "is_gps_active": True,
             "last_seen": last_seen_iso
         })
+
+
+def _normalize_indian_phone(raw_phone):
+    digits = ''.join(ch for ch in str(raw_phone or '') if ch.isdigit())
+    if len(digits) >= 10:
+        return '0' + digits[-10:]
+    return digits
+
+
+class CallCustomerView(APIView):
+    """
+    Bridges a masked call between the assigned delivery rider and the customer via Exotel.
+    Neither party sees the other's real phone number.
+    """
+    permission_classes = [IsDeliveryBoy]
+
+    def post(self, request, order_id):
+        import base64
+        import json
+        import urllib.parse
+        import urllib.request
+        import urllib.error
+        from django.conf import settings
+
+        try:
+            profile = request.user.delivery_profile
+        except Exception:
+            return Response(
+                {"error": "Delivery boy profile not found."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        session_err = verify_rider_device_session(request, profile)
+        if session_err:
+            return session_err
+
+        delivery = (
+            Delivery.objects.select_related('order')
+            .filter(order_id=order_id, delivery_boy=request.user, status='assigned')
+            .first()
+        )
+        if not delivery:
+            return Response(
+                {"error": "Active assigned delivery not found for this order."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        sid = getattr(settings, 'EXOTEL_ACCOUNT_SID', '')
+        api_key = getattr(settings, 'EXOTEL_API_KEY', '')
+        api_token = getattr(settings, 'EXOTEL_API_TOKEN', '')
+        subdomain = getattr(settings, 'EXOTEL_SUBDOMAIN', 'api.exotel.com')
+        caller_id = getattr(settings, 'EXOTEL_CALLER_ID', '')
+
+        if not (sid and api_key and api_token and caller_id):
+            return Response(
+                {"error": "Call masking is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        rider_phone = _normalize_indian_phone(getattr(request.user, 'phone_number', ''))
+        customer_phone = _normalize_indian_phone(delivery.order.customer_phone)
+
+        if not rider_phone or not customer_phone:
+            return Response(
+                {"error": "Rider or customer phone number is missing."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        url = f"https://{subdomain}/v1/Accounts/{sid}/Calls/connect.json"
+        payload = urllib.parse.urlencode({
+            'From': rider_phone,
+            'To': customer_phone,
+            'CallerId': caller_id,
+            'CallType': 'trans',
+        }).encode('utf-8')
+
+        auth = base64.b64encode(f"{api_key}:{api_token}".encode('utf-8')).decode('utf-8')
+        req = urllib.request.Request(url, data=payload, method='POST')
+        req.add_header('Authorization', f'Basic {auth}')
+        req.add_header('Content-Type', 'application/x-www-form-urlencoded')
+
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp_data = json.loads(resp.read().decode('utf-8'))
+                call_sid = resp_data.get('Call', {}).get('Sid')
+                return Response({
+                    "message": "Connecting masked call to your phone. Please pick up!",
+                    "call_sid": call_sid,
+                })
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode('utf-8', errors='replace')
+            msg = "Failed to initiate masked call."
+            try:
+                err_json = json.loads(err_body)
+                msg = err_json.get('RestException', {}).get('Message') or msg
+            except Exception:
+                pass
+            return Response({"error": msg}, status=status.HTTP_502_BAD_GATEWAY)
+        except Exception:
+            return Response(
+                {"error": "Could not reach call service. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )

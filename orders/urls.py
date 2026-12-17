@@ -25,4 +25,5 @@ urlpatterns = [
     # --- 💳 RAZORPAY PAYMENT GATEWAY ---
     path('create-order', views.RazorpayCreateOrderView.as_view(), name='razorpay-create-order'),
     path('verify-payment', views.RazorpayVerifyPaymentView.as_view(), name='razorpay-verify-payment'),
+    path('razorpay-webhook', views.RazorpayWebhookView.as_view(), name='razorpay-webhook'),
 ]

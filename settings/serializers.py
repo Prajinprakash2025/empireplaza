@@ -238,6 +238,12 @@ class SiteSettingSerializer(serializers.ModelSerializer):
     is_manually_open = serializers.BooleanField(
         required=False
     )
+    isTemporarilyPaused = serializers.BooleanField(
+        required=False
+    )
+    is_temporarily_paused = serializers.BooleanField(
+        required=False
+    )
 
     isCodEnabled = serializers.BooleanField(
         required=False
@@ -386,6 +392,8 @@ class SiteSettingSerializer(serializers.ModelSerializer):
             'closing_time',
             'isManuallyOpen',
             'is_manually_open',
+            'isTemporarilyPaused',
+            'is_temporarily_paused',
             'isOpen',
             'is_open',
             'isCodEnabled',
@@ -453,6 +461,7 @@ class SiteSettingSerializer(serializers.ModelSerializer):
         radius_val = float(instance.delivery_radius or 0.0)
         is_open_val = bool(instance.is_open)
         is_manual_val = bool(instance.is_manually_open)
+        is_paused_val = bool(instance.is_temporarily_paused)
         is_cod_val = bool(instance.is_cod_enabled)
         op_time = str(instance.opening_time) if instance.opening_time else None
         cl_time = str(instance.closing_time) if instance.closing_time else None
@@ -478,6 +487,9 @@ class SiteSettingSerializer(serializers.ModelSerializer):
 
         data['is_manually_open'] = is_manual_val
         data['isManuallyOpen'] = is_manual_val
+
+        data['is_temporarily_paused'] = is_paused_val
+        data['isTemporarilyPaused'] = is_paused_val
 
         data['is_cod_enabled'] = is_cod_val
         data['isCodEnabled'] = is_cod_val
@@ -590,6 +602,12 @@ class SiteSettingSerializer(serializers.ModelSerializer):
             instance.is_manually_open = validated_data.pop('is_manually_open')
         elif 'isManuallyOpen' in validated_data:
             instance.is_manually_open = validated_data.pop('isManuallyOpen')
+
+        # Handle temporary rush pause
+        if 'is_temporarily_paused' in validated_data:
+            instance.is_temporarily_paused = validated_data.pop('is_temporarily_paused')
+        elif 'isTemporarilyPaused' in validated_data:
+            instance.is_temporarily_paused = validated_data.pop('isTemporarilyPaused')
 
         # Handle COD
         if 'is_cod_enabled' in validated_data:

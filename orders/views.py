@@ -321,9 +321,9 @@ class DeliveryEstimateView(APIView):
                 'is_store_open': is_store_open,
                 'is_open': is_store_open,
                 'is_cod_enabled': bool(getattr(site_settings, 'is_cod_enabled', False)),
-                'base_delivery_charge': float(getattr(site_settings, 'base_delivery_charge', 20.00) or 20.00),
-                'base_delivery_distance': float(getattr(site_settings, 'base_delivery_distance', 1.0) or 1.0),
-                'per_km_charge': float(getattr(site_settings, 'per_km_charge', 10.00) or 10.00),
+                'base_delivery_charge': float(site_settings.base_delivery_charge) if getattr(site_settings, 'base_delivery_charge', None) is not None else 20.0,
+                'base_delivery_distance': float(site_settings.base_delivery_distance) if getattr(site_settings, 'base_delivery_distance', None) is not None else 1.0,
+                'per_km_charge': float(site_settings.per_km_charge) if getattr(site_settings, 'per_km_charge', None) is not None else 10.0,
                 'free_delivery_threshold': float(site_settings.free_delivery_threshold) if getattr(site_settings, 'free_delivery_threshold', None) is not None else None,
                 'is_free': bool(fee == Decimal('0.00')),
             }
@@ -919,23 +919,290 @@ class StaffDashboardAnalyticsView(APIView):
 # 💳 RAZORPAY PAYMENT GATEWAY INTEGRATION
 # ============================================================
 
+class _OrderRejectedError(Exception):
+    pass
+
+
+def _auto_refund_razorpay_payment(razorpay_payment_id, reason):
+    """Issues a full automatic refund via Razorpay when a paid order cannot be fulfilled."""
+    import razorpay
+    from django.conf import settings as django_settings
+    key_id = getattr(django_settings, 'RAZORPAY_KEY_ID', '')
+    key_secret = getattr(django_settings, 'RAZORPAY_KEY_SECRET', '')
+    if not (key_id and key_secret and razorpay_payment_id):
+        return False, "Razorpay credentials or payment ID missing"
+    try:
+        client = razorpay.Client(auth=(key_id, key_secret))
+        refund = client.payment.refund(
+            razorpay_payment_id,
+            {"notes": {"reason": str(reason)[:240]}}
+        )
+        return True, refund.get("id", "refunded")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _finalize_paid_razorpay_attempt(
+    razorpay_order_id,
+    razorpay_payment_id,
+    user=None,
+    address_id_override=None,
+    special_instructions='',
+    request=None,
+):
+    """
+    Atomically finalizes a verified/captured Razorpay payment into an Order.
+    Uses the PaymentAttempt's price-locked snapshot so mid-payment price edits never
+    strand customer funds. If fulfillment is impossible (shop closed, item unavailable),
+    rolls back and triggers an automatic full refund via Razorpay.
+    Returns (order_data, error_message, already_completed).
+    """
+    from decimal import Decimal
+    import time
+    from django.db import OperationalError, transaction
+    from django.utils import timezone
+    from accounts.models import Address
+    from menu.models import MenuItem, MenuItemVariant
+    from settings.models import SiteSetting
+    from .models import Cart, Order, OrderItem, PaymentAttempt
+    from .serializers import OrderReadSerializer
+    from .pusher_utils import trigger_order_event
+    from .distance_utils import calculate_haversine_distance_km, calculate_delivery_fee
+
+    rejected_reason = None
+    attempt_id_for_refund = None
+
+    try:
+        with transaction.atomic():
+            existing_order = Order.objects.filter(razorpay_payment_id=razorpay_payment_id).first()
+            if existing_order:
+                order_data = OrderReadSerializer(existing_order, context={'request': request} if request else {}).data
+                return order_data, None, True
+
+            qs = PaymentAttempt.objects.select_for_update().filter(razorpay_order_id=razorpay_order_id)
+            if user is not None:
+                qs = qs.filter(user=user)
+            attempt = qs.first()
+
+            if not attempt:
+                return None, "No matching payment checkout attempt found.", False
+
+            attempt_id_for_refund = attempt.id
+
+            if attempt.status == 'completed' and attempt.order:
+                order_data = OrderReadSerializer(attempt.order, context={'request': request} if request else {}).data
+                return order_data, None, True
+
+            if attempt.status == 'failed':
+                return None, "This payment attempt was already marked failed/refunded.", False
+
+            attempt_user = attempt.user
+            snapshot = attempt.cart_snapshot or {}
+            # Always bind to the address locked at payment creation (never allow post-payment address swap)
+            eff_address_id = attempt.address_id
+            eff_instructions = (special_instructions or snapshot.get('special_instructions') or '').strip()
+
+            if not eff_address_id:
+                raise _OrderRejectedError("Delivery address ID is required to finalize order.")
+
+            addr = Address.objects.filter(id=eff_address_id, user=attempt_user).first()
+            if not addr:
+                raise _OrderRejectedError("Selected delivery address no longer exists.")
+
+            site_settings = SiteSetting.objects.first()
+            if site_settings and not site_settings.is_open:
+                raise _OrderRejectedError("Empire Plaza is currently closed for online orders.")
+
+            snapshot_items = snapshot.get('items') or []
+            if snapshot_items:
+                # Validate current availability of every item in the locked snapshot
+                resolved_items = []
+                for s_item in snapshot_items:
+                    m_item = MenuItem.objects.filter(id=s_item.get('menu_item_id')).first()
+                    if not m_item or not m_item.is_available:
+                        item_label = s_item.get('item_name') or 'An item'
+                        raise _OrderRejectedError(f"'{item_label}' is currently unavailable.")
+                    v_item = None
+                    if s_item.get('variant_id'):
+                        v_item = MenuItemVariant.objects.filter(id=s_item.get('variant_id')).first()
+                        if not v_item or not v_item.is_available:
+                            raise _OrderRejectedError(
+                                f"'{m_item.name} - {s_item.get('variant_name', '')}' is currently unavailable."
+                            )
+                    resolved_items.append((m_item, v_item, s_item))
+
+                delivery_fee = Decimal(str(snapshot.get('delivery_fee', '0.00')))
+                subtotal = Decimal(str(snapshot.get('subtotal', '0.00')))
+                total_price = Decimal(str(attempt.amount))
+
+                formatted_address = ", ".join(
+                    p for p in [addr.address_line, addr.city, addr.state, addr.pincode] if p
+                )
+                order = Order.objects.create(
+                    user=attempt_user,
+                    customer_name=addr.full_name or attempt_user.first_name or attempt_user.username,
+                    customer_phone=addr.phone_number or attempt_user.phone_number,
+                    delivery_address=formatted_address,
+                    delivery_latitude=addr.latitude,
+                    delivery_longitude=addr.longitude,
+                    delivery_distance_km=float(snapshot.get('delivery_distance_km', 0.0) or 0.0),
+                    special_instructions=eff_instructions,
+                    delivery_fee=delivery_fee,
+                    total_price=total_price,
+                    payment_status='completed',
+                    status='preparing',
+                    razorpay_order_id=razorpay_order_id,
+                    razorpay_payment_id=razorpay_payment_id,
+                )
+                for m_item, v_item, s_item in resolved_items:
+                    OrderItem.objects.create(
+                        order=order,
+                        menu_item=m_item,
+                        variant=v_item,
+                        item_name=s_item.get('item_name') or m_item.name,
+                        variant_name=s_item.get('variant_name') or (v_item.size_name if v_item else ''),
+                        quantity=int(s_item.get('quantity', 1)),
+                        unit_price=Decimal(str(s_item.get('unit_price', '0.00'))),
+                    )
+                Cart.objects.filter(user=attempt_user).delete()
+            else:
+                # Fallback for legacy attempts created without item-level snapshot
+                cart = Cart.objects.filter(user=attempt_user).first()
+                if not cart or not cart.items.exists():
+                    raise _OrderRejectedError("Cart is empty and no order snapshot was found.")
+                cart_subtotal = Decimal('0.00')
+                for item in cart.items.select_related('menu_item', 'variant'):
+                    if not item.menu_item.is_available or (item.variant and not item.variant.is_available):
+                        raise _OrderRejectedError(f"'{item.menu_item.name}' is currently unavailable.")
+                    price = (
+                        item.variant.offer_price or item.variant.actual_price
+                        if item.variant
+                        else item.menu_item.offer_price or item.menu_item.actual_price
+                    ) or Decimal('0.00')
+                    pkg = (
+                        item.variant.packing_charge
+                        if item.variant and item.variant.packing_charge is not None
+                        else item.menu_item.packing_charge
+                    ) or Decimal('0.00')
+                    cart_subtotal += (Decimal(str(price)) + Decimal(str(pkg))) * item.quantity
+
+                delivery_fee = Decimal('0.00')
+                if site_settings:
+                    if addr.latitude and addr.longitude and site_settings.latitude and site_settings.longitude:
+                        dist_km = calculate_haversine_distance_km(
+                            site_settings.latitude, site_settings.longitude, addr.latitude, addr.longitude
+                        )
+                        delivery_fee = calculate_delivery_fee(dist_km, cart_subtotal, site_settings)
+                    else:
+                        delivery_fee = calculate_delivery_fee(0.0, cart_subtotal, site_settings)
+
+                if Decimal(str(cart_subtotal + delivery_fee)) != Decimal(str(attempt.amount)):
+                    raise _OrderRejectedError(
+                        f"Payment amount mismatch: authorized ₹{attempt.amount}, current ₹{cart_subtotal + delivery_fee}."
+                    )
+
+                class _FakeReq:
+                    def __init__(self, u):
+                        self.user = u
+
+                serializer = CheckoutSerializer(
+                    data={
+                        'address_id': eff_address_id,
+                        'special_instructions': eff_instructions,
+                        'payment_method': 'online',
+                    },
+                    context={
+                        'request': request or _FakeReq(attempt_user),
+                        'verified_online_payment': True,
+                        'razorpay_order_id': razorpay_order_id,
+                        'razorpay_payment_id': razorpay_payment_id,
+                        'authorized_delivery_fee': delivery_fee,
+                    }
+                )
+                serializer.is_valid(raise_exception=True)
+                order = serializer.save()
+                order.payment_status = 'completed'
+                order.status = 'preparing'
+                order.razorpay_order_id = razorpay_order_id
+                order.razorpay_payment_id = razorpay_payment_id
+                order.save(update_fields=['payment_status', 'status', 'razorpay_order_id', 'razorpay_payment_id'])
+
+            attempt.status = 'completed'
+            attempt.razorpay_payment_id = razorpay_payment_id
+            attempt.order = order
+            attempt.save(update_fields=['status', 'razorpay_payment_id', 'order', 'updated_at'])
+
+            order_data = OrderReadSerializer(order, context={'request': request} if request else {}).data
+            trigger_order_event('new-order', order_data)
+            return order_data, None, False
+
+    except _OrderRejectedError as e:
+        rejected_reason = str(e)
+    except OperationalError as e:
+        # Handle SQLite 'database is locked' during simultaneous verify-payment + webhook race
+        if 'locked' in str(e).lower():
+            for _ in range(3):
+                time.sleep(0.15)
+                existing_order = Order.objects.filter(razorpay_payment_id=razorpay_payment_id).first()
+                if existing_order:
+                    order_data = OrderReadSerializer(existing_order, context={'request': request} if request else {}).data
+                    return order_data, None, True
+        return None, "Payment is being finalized. Please refresh your orders in a moment.", False
+
+    # Double-check that no concurrent request (e.g. webhook/verify race) already created the Order before refunding
+    existing_order = Order.objects.filter(razorpay_payment_id=razorpay_payment_id).first()
+    if existing_order:
+        order_data = OrderReadSerializer(existing_order, context={'request': request} if request else {}).data
+        return order_data, None, True
+
+    # Order creation rolled back on a definite business rejection -> issue automatic full refund
+    refund_ok, refund_info = _auto_refund_razorpay_payment(razorpay_payment_id, rejected_reason)
+    if attempt_id_for_refund:
+        try:
+            att = PaymentAttempt.objects.filter(id=attempt_id_for_refund).first()
+            if att and att.status != 'completed':
+                snap = dict(att.cart_snapshot or {})
+                snap['auto_refund'] = {
+                    'attempted': True,
+                    'success': refund_ok,
+                    'info': refund_info,
+                    'reason': rejected_reason,
+                }
+                att.status = 'failed'
+                att.razorpay_payment_id = razorpay_payment_id
+                att.cart_snapshot = snap
+                att.save(update_fields=['status', 'razorpay_payment_id', 'cart_snapshot', 'updated_at'])
+        except Exception:
+            pass
+
+    if refund_ok:
+        return None, f"{rejected_reason} Your payment has been automatically refunded (Ref: {refund_info}).", False
+    return None, f"{rejected_reason} Automatic refund could not be completed ({refund_info}). Please contact support with Payment ID {razorpay_payment_id}.", False
+
+
 class RazorpayCreateOrderView(APIView):
     """
-    F02 FIX: Creates a Razorpay Order ID strictly bound to the authenticated customer's
-    server-calculated cart total and address-based delivery fee.
-    Client-supplied amounts are never accepted.
+    Creates a Razorpay order on the server using the authenticated customer's active cart
+    and persists a price-locked PaymentAttempt snapshot.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         import razorpay
-        from django.conf import settings
+        from datetime import datetime
+        from decimal import Decimal
+        from django.conf import settings as django_settings
+        from accounts.models import Address
+        from settings.models import SiteSetting
+        from .models import Cart, PaymentAttempt
+        from .distance_utils import calculate_haversine_distance_km, calculate_delivery_fee
 
         currency = request.data.get('currency', 'INR')
-        receipt = request.data.get('receipt')
+        receipt = request.data.get('receipt', '')
+        special_instructions = str(request.data.get('special_instructions', '') or '')[:300]
 
-        key_id = getattr(settings, 'RAZORPAY_KEY_ID', '')
-        key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', '')
+        key_id = getattr(django_settings, 'RAZORPAY_KEY_ID', '')
+        key_secret = getattr(django_settings, 'RAZORPAY_KEY_SECRET', '')
 
         if not key_id or not key_secret:
             return Response({
@@ -948,11 +1215,23 @@ class RazorpayCreateOrderView(APIView):
         if not cart or not cart.items.exists():
             return Response({
                 'status': False,
-                'error': 'Cart is empty. Cannot create payment order.'
+                'error': 'Your cart is empty. Add items before initiating payment.'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         subtotal = Decimal('0.00')
+        snapshot_items = []
         for item in cart.items.select_related('menu_item', 'variant'):
+            if not item.menu_item.is_available:
+                return Response({
+                    'status': False,
+                    'error': f"'{item.menu_item.name}' is currently unavailable."
+                }, status=status.HTTP_400_BAD_REQUEST)
+            if item.variant and not item.variant.is_available:
+                return Response({
+                    'status': False,
+                    'error': f"'{item.menu_item.name} - {item.variant.size_name}' is currently unavailable."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
             price = (
                 item.variant.offer_price or item.variant.actual_price
                 if item.variant
@@ -963,9 +1242,19 @@ class RazorpayCreateOrderView(APIView):
                 if item.variant and item.variant.packing_charge is not None
                 else item.menu_item.packing_charge
             ) or Decimal('0.00')
-            subtotal += (Decimal(str(price)) + Decimal(str(pkg))) * item.quantity
+            unit_total = Decimal(str(price)) + Decimal(str(pkg))
+            subtotal += unit_total * item.quantity
+            snapshot_items.append({
+                'menu_item_id': item.menu_item_id,
+                'variant_id': item.variant_id,
+                'item_name': item.menu_item.name,
+                'variant_name': item.variant.size_name if item.variant else '',
+                'quantity': item.quantity,
+                'unit_price': str(unit_total),
+            })
 
         delivery_fee = Decimal('0.00')
+        dist_km = 0.0
         address_id_raw = request.data.get('address_id')
         if address_id_raw is None or str(address_id_raw).strip() == '':
             return Response({
@@ -1057,7 +1346,6 @@ class RazorpayCreateOrderView(APIView):
             }
             rzp_order = client.order.create(data=order_data)
 
-            # Persist pending PaymentAttempt linking server-calculated amount and authenticated user
             PaymentAttempt.objects.create(
                 user=request.user,
                 razorpay_order_id=rzp_order.get("id"),
@@ -1068,8 +1356,11 @@ class RazorpayCreateOrderView(APIView):
                 cart_snapshot={
                     'subtotal': str(subtotal),
                     'delivery_fee': str(delivery_fee),
+                    'delivery_distance_km': round(float(dist_km), 2),
                     'total': str(total_amount),
-                    'items_count': cart.items.count(),
+                    'items_count': len(snapshot_items),
+                    'items': snapshot_items,
+                    'special_instructions': special_instructions,
                 }
             )
 
@@ -1095,35 +1386,32 @@ class RazorpayCreateOrderView(APIView):
 
 class RazorpayVerifyPaymentView(APIView):
     """
-    F02 FIX: Verifies Razorpay HMAC signature, ensures the payment ID has never been consumed,
-    validates payment attempt ownership against the authenticated customer,
-    and atomically creates the finalized order.
+    Verifies Razorpay HMAC signature and atomically finalizes the order (with auto-refund fallback).
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         import hmac
         import hashlib
-        from django.conf import settings
+        from django.conf import settings as django_settings
 
-        razorpay_order_id = request.data.get('razorpay_order_id')
-        razorpay_payment_id = request.data.get('razorpay_payment_id')
-        razorpay_signature = request.data.get('razorpay_signature')
+        razorpay_order_id = request.data.get("razorpay_order_id")
+        razorpay_payment_id = request.data.get("razorpay_payment_id")
+        razorpay_signature = request.data.get("razorpay_signature")
 
-        if not razorpay_order_id or not razorpay_payment_id or not razorpay_signature:
+        if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature]):
             return Response({
                 "status": False,
-                "error": "Missing required payment fields: razorpay_order_id, razorpay_payment_id, and razorpay_signature are required."
+                "error": "Missing payment verification fields (order_id, payment_id, signature)."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', '')
+        key_secret = getattr(django_settings, 'RAZORPAY_KEY_SECRET', '')
         if not key_secret:
             return Response({
                 "status": False,
                 "error": "Razorpay secret key not configured on server."
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        # 1. Cryptographic HMAC verification
         msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode('utf-8')
         generated_signature = hmac.new(
             key_secret.encode('utf-8'),
@@ -1137,133 +1425,27 @@ class RazorpayVerifyPaymentView(APIView):
                 "error": "Signature verification failed. Payment proof is invalid."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Atomically verify payment attempt and enforce single-use consumption (F02 Fix)
-        with transaction.atomic():
-            # Check if this razorpay_payment_id has already been consumed anywhere in the database
-            if Order.objects.filter(razorpay_payment_id=razorpay_payment_id).exists():
-                return Response({
-                    "status": False,
-                    "error": "This payment ID has already been consumed for another order. Replay rejected."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            # Lock the PaymentAttempt row for this user and order id
-            attempt = PaymentAttempt.objects.select_for_update().filter(
-                razorpay_order_id=razorpay_order_id,
-                user=request.user
-            ).first()
-
-            if not attempt:
-                return Response({
-                    "status": False,
-                    "error": "No matching payment checkout attempt found for your account."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            if attempt.status == 'completed':
-                return Response({
-                    "status": False,
-                    "error": "This payment attempt has already been completed and consumed."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            address_id_raw = request.data.get('address_id') or getattr(attempt, 'address_id', None)
-            special_instructions = request.data.get('special_instructions', '')
-
-            if not address_id_raw:
-                return Response({
-                    "status": False,
-                    "error": "Delivery address ID is required to finalize order."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
+        address_id_raw = request.data.get('address_id')
+        address_id = None
+        if address_id_raw is not None and str(address_id_raw).strip() != '':
             try:
                 address_id = int(str(address_id_raw).strip())
-                if address_id <= 0:
-                    raise ValueError()
             except (ValueError, TypeError):
-                return Response({
-                    "status": False,
-                    "error": "Invalid address ID: must be a positive integer."
-                }, status=status.HTTP_400_BAD_REQUEST)
+                address_id = None
 
-            # CRITICAL F02 FIX: Compute current cart total and verify against PaymentAttempt amount BEFORE checkout!
-            cart = Cart.objects.filter(user=request.user).first()
-            if not cart or not cart.items.exists():
-                return Response({"status": False, "error": "Cart is empty."}, status=status.HTTP_400_BAD_REQUEST)
+        special_instructions = str(request.data.get('special_instructions', '') or '')[:300]
 
-            cart_subtotal = Decimal('0.00')
-            for item in cart.items.select_related('menu_item', 'variant'):
-                price = (
-                    item.variant.offer_price or item.variant.actual_price
-                    if item.variant
-                    else item.menu_item.offer_price or item.menu_item.actual_price
-                ) or Decimal('0.00')
-                pkg = (
-                    item.variant.packing_charge
-                    if item.variant and item.variant.packing_charge is not None
-                    else item.menu_item.packing_charge
-                ) or Decimal('0.00')
-                cart_subtotal += (Decimal(str(price)) + Decimal(str(pkg))) * item.quantity
+        order_data, err_msg, _ = _finalize_paid_razorpay_attempt(
+            razorpay_order_id=razorpay_order_id,
+            razorpay_payment_id=razorpay_payment_id,
+            user=request.user,
+            address_id_override=address_id,
+            special_instructions=special_instructions,
+            request=request,
+        )
 
-            delivery_fee = Decimal('0.00')
-            addr = Address.objects.filter(id=address_id, user=request.user).first()
-            site_settings = SiteSetting.objects.first()
-            if addr and site_settings:
-                if addr.latitude and addr.longitude and site_settings.latitude and site_settings.longitude:
-                    dist_km = calculate_haversine_distance_km(
-                        site_settings.latitude, site_settings.longitude,
-                        addr.latitude, addr.longitude
-                    )
-                    delivery_fee = calculate_delivery_fee(dist_km, cart_subtotal, site_settings)
-                else:
-                    delivery_fee = calculate_delivery_fee(0.0, cart_subtotal, site_settings)
-
-            current_cart_total = cart_subtotal + delivery_fee
-
-            # Price-binding verification: reject if cart total has changed since payment attempt creation
-            if Decimal(str(current_cart_total)) != Decimal(str(attempt.amount)):
-                return Response({
-                    "status": False,
-                    "error": f"Payment amount mismatch: Payment attempt authorized for ₹{attempt.amount}, but cart total is ₹{current_cart_total}. Checkout rejected."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            checkout_data = {
-                'address_id': address_id,
-                'special_instructions': special_instructions,
-                'payment_method': 'online',
-            }
-            serializer = CheckoutSerializer(
-                data=checkout_data,
-                context={
-                    'request': request,
-                    'verified_online_payment': True,
-                    'razorpay_order_id': razorpay_order_id,
-                    'razorpay_payment_id': razorpay_payment_id,
-                    'authorized_delivery_fee': delivery_fee,
-                }
-            )
-            serializer.is_valid(raise_exception=True)
-            order = serializer.save()
-
-            # Second-layer post-creation verification: ensure final order total price matches attempt amount exactly
-            if Decimal(str(order.total_price)) != Decimal(str(attempt.amount)):
-                transaction.set_rollback(True)
-                return Response({
-                    "status": False,
-                    "error": f"Payment amount mismatch: Final order price ₹{order.total_price} does not match authorized amount ₹{attempt.amount}."
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            order.payment_status = 'completed'
-            order.status = 'preparing'
-            order.razorpay_order_id = razorpay_order_id
-            order.razorpay_payment_id = razorpay_payment_id
-            order.save(update_fields=['payment_status', 'status', 'razorpay_order_id', 'razorpay_payment_id'])
-
-            # Mark PaymentAttempt as completed and link to order
-            attempt.status = 'completed'
-            attempt.razorpay_payment_id = razorpay_payment_id
-            attempt.order = order
-            attempt.save(update_fields=['status', 'razorpay_payment_id', 'order', 'updated_at'])
-
-            order_data = OrderReadSerializer(order, context={'request': request}).data
-            trigger_order_event('new-order', order_data)
+        if err_msg:
+            return Response({"status": False, "error": err_msg}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({
             "status": True,
@@ -1275,3 +1457,72 @@ class RazorpayVerifyPaymentView(APIView):
                 "order": order_data
             }
         }, status=status.HTTP_200_OK)
+
+
+class RazorpayWebhookView(APIView):
+    """
+    Server-to-server Razorpay Webhook handler (payment.captured / order.paid).
+    Recovers orders when a customer's browser closes or internet drops right after paying.
+    """
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        import hmac
+        import hashlib
+        import json
+        import razorpay
+        from django.conf import settings as django_settings
+
+        webhook_secret = getattr(django_settings, 'RAZORPAY_WEBHOOK_SECRET', '')
+        signature = request.headers.get('X-Razorpay-Signature', '')
+        raw_body = request.body
+
+        if webhook_secret:
+            expected_sig = hmac.new(
+                webhook_secret.encode('utf-8'),
+                raw_body,
+                hashlib.sha256
+            ).hexdigest()
+            if not signature or not hmac.compare_digest(expected_sig, signature):
+                return Response({"status": False, "error": "Invalid webhook signature."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            payload = json.loads(raw_body.decode('utf-8'))
+        except Exception:
+            return Response({"status": False, "error": "Invalid JSON."}, status=status.HTTP_400_BAD_REQUEST)
+
+        event = payload.get('event')
+        if event not in ('payment.captured', 'order.paid'):
+            return Response({"status": True, "ignored": event}, status=status.HTTP_200_OK)
+
+        payment_entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
+        rzp_payment_id = payment_entity.get('id')
+        rzp_order_id = payment_entity.get('order_id')
+
+        if not rzp_payment_id or not rzp_order_id:
+            return Response({"status": True, "ignored": "missing_ids"}, status=status.HTTP_200_OK)
+
+        # If RAZORPAY_WEBHOOK_SECRET is not set yet, verify payment authenticity directly via Razorpay API
+        if not webhook_secret:
+            key_id = getattr(django_settings, 'RAZORPAY_KEY_ID', '')
+            key_secret = getattr(django_settings, 'RAZORPAY_KEY_SECRET', '')
+            if not (key_id and key_secret):
+                return Response({"status": False, "error": "Razorpay not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            try:
+                client = razorpay.Client(auth=(key_id, key_secret))
+                fetched = client.payment.fetch(rzp_payment_id)
+                if fetched.get('status') != 'captured' or fetched.get('order_id') != rzp_order_id:
+                    return Response({"status": False, "error": "Payment not captured."}, status=status.HTTP_400_BAD_REQUEST)
+            except Exception:
+                return Response({"status": False, "error": "Could not verify payment with Razorpay."}, status=status.HTTP_400_BAD_REQUEST)
+
+        order_data, err_msg, already_done = _finalize_paid_razorpay_attempt(
+            razorpay_order_id=rzp_order_id,
+            razorpay_payment_id=rzp_payment_id,
+        )
+
+        if err_msg:
+            return Response({"status": True, "refunded_or_rejected": True, "detail": err_msg}, status=status.HTTP_200_OK)
+
+        return Response({"status": True, "already_completed": already_done}, status=status.HTTP_200_OK)
