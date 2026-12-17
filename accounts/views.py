@@ -857,6 +857,14 @@ class LogoutView(APIView):
             except Exception:
                 pass
 
+        # A rider phone that was replaced by a newer login may only sign itself out.
+        # Its logout must not revoke the new phone's tokens or take the rider offline.
+        if user and getattr(user, 'role', '') == 'delivery_boy':
+            rider_profile = DeliveryBoyProfile.objects.filter(user=user).first()
+            device_token = request.headers.get('X-Device-Session') or request.COOKIES.get('delivery_session_token')
+            if rider_profile and rider_profile.active_session_token and rider_profile.active_session_token != device_token:
+                is_already_revoked = True
+
         # P2-01 FIX: Idempotent logout! If the presented session is already revoked,
         # DO NOT increment user.token_version and DO NOT mutate rider status.
         # This prevents duplicate/replayed logout requests from revoking fresh sessions!
