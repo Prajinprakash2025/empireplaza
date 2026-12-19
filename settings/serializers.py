@@ -497,8 +497,26 @@ class SiteSettingSerializer(serializers.ModelSerializer):
         data['is_cod_enabled'] = is_cod_val
         data['isCodEnabled'] = is_cod_val
 
-        # If an OfferBanner is activated in the Offer Library, use it!
-        active_banner = OfferBanner.objects.filter(is_active=True).first()
+        # Populate active OfferBanners for the home poster carousel
+        active_banners = list(OfferBanner.objects.filter(is_active=True).order_by('-created_at'))
+        active_banner = active_banners[0] if active_banners else None
+        serialized_banners = []
+        for b in active_banners:
+            b_img = resolve_media_url(self.context.get('request'), b.image) if b.image else None
+            b_hidden = bool(
+                b.hide_text_overlay
+                or not (b.title or b.badge_text or b.subtitle)
+            )
+            serialized_banners.append({
+                'id': b.id,
+                'title': str(b.title or ""),
+                'subtitle': str(b.subtitle or ""),
+                'badgeText': str(b.badge_text or ""),
+                'image': b_img,
+                'hideTextOverlay': b_hidden,
+            })
+        data['active_offer_banners'] = serialized_banners
+        data['activeOfferBanners'] = serialized_banners
         if active_banner:
             data['offer_badge_text'] = str(active_banner.badge_text or "")
             data['offerBadgeText'] = str(active_banner.badge_text or "")

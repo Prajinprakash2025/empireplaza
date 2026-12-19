@@ -95,8 +95,6 @@ class OfferBannerListCreateView(generics.ListCreateAPIView):
 
     def perform_create(self, serializer):
         is_active = self.request.data.get('is_active') in ['true', 'True', True]
-        if is_active:
-            OfferBanner.objects.all().update(is_active=False)
         serializer.save(is_active=is_active)
         cache.delete(SITE_SETTINGS_CACHE_KEY)
 
@@ -145,10 +143,7 @@ class OfferBannerActivateView(APIView):
             banner.is_active = False
         elif action == 'toggle':
             banner.is_active = not banner.is_active
-            if banner.is_active:
-                OfferBanner.objects.exclude(pk=banner.pk).update(is_active=False)
         else:
-            OfferBanner.objects.exclude(pk=banner.pk).update(is_active=False)
             banner.is_active = True
 
         banner.save()
